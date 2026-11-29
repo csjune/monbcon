@@ -127,11 +127,11 @@ static SYSTEM_BUS: Mutex<Option<zbus::Connection>> = Mutex::new(None);
 
 fn set_with_logind(device_name: &str, raw: u32) -> zbus::Result<()> {
     zbus::block_on(async {
-        let connection = match SYSTEM_BUS
+        let cached = SYSTEM_BUS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        {
+            .clone();
+        let connection = match cached {
             Some(connection) => connection,
             None => {
                 let connection = zbus::Connection::system().await?;
@@ -386,7 +386,7 @@ fn read_u32(path: &Path) -> Result<u32, BackendError> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::drm::{Connectors, test_connector};
+    use super::super::drm::{Connectors, test_connector};
     use super::{BacklightValues, Panel, i2c_bus_of, internal_monitors, type_priority};
     use crate::controller::AdjustableMonitor;
 
