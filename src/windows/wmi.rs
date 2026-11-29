@@ -159,7 +159,7 @@ pub(super) fn discover(
                 id: MonitorId::new(format!("wmi:{}", normalize_pnp_id(&monitor.InstanceName))),
                 pnp_id,
                 name,
-                brightness: monitor.CurrentBrightness as i32,
+                brightness: i32::from(monitor.CurrentBrightness).clamp(0, 100),
                 instance_path,
             }
         })
@@ -254,7 +254,9 @@ fn friendly_name_from_wmi(name: &Option<Vec<u16>>) -> Option<String> {
 fn wmi_instance_to_pnp_id(instance_name: &str) -> Option<String> {
     let base = instance_name
         .rsplit_once('_')
-        .filter(|(_, suffix)| suffix.chars().all(|character| character.is_ascii_digit()))
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.chars().all(|character| character.is_ascii_digit())
+        })
         .map_or(instance_name, |(base, _)| base);
 
     if base.is_empty() {
@@ -355,6 +357,10 @@ mod tests {
         assert_eq!(
             wmi_instance_to_pnp_id("DISPLAY\\BOE1234\\4&ABCD&0&UID265988_0").as_deref(),
             Some("DISPLAY\\BOE1234\\4&ABCD&0&UID265988")
+        );
+        assert_eq!(
+            wmi_instance_to_pnp_id("DISPLAY\\BOE1234\\4&ABCD_").as_deref(),
+            Some("DISPLAY\\BOE1234\\4&ABCD_")
         );
     }
 }

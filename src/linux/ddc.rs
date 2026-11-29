@@ -32,6 +32,7 @@ const REPLY_DELAY: Duration = Duration::from_millis(50);
 const COMMAND_DELAY: Duration = Duration::from_millis(50);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 const GET_VCP_ATTEMPTS: usize = 3;
+const SET_VCP_ATTEMPTS: usize = 3;
 
 pub(super) struct DdcDiscovery {
     pub(super) monitors: Vec<DdcMonitor>,
@@ -75,12 +76,10 @@ impl AdjustableMonitor for DdcMonitor {
     fn set_brightness(&mut self, percent: i32) -> Result<(), BackendError> {
         let percent = percent.clamp(0, 100);
         let raw = percent_to_raw(percent, 0, u32::from(self.max)) as u16;
-        self.channel
-            .write(&set_vcp_request(VCP_BRIGHTNESS, raw))
-            .map_err(|error| BackendError::Device {
-                context: "failed to set DDC brightness",
-                details: format!("{} on i2c-{}: {error}", self.name, self.channel.bus),
-            })?;
+        set_vcp(&mut self.channel, VCP_BRIGHTNESS, raw).map_err(|error| BackendError::Device {
+            context: "failed to set DDC brightness",
+            details: format!("{} on i2c-{}: {error}", self.name, self.channel.bus),
+        })?;
 
         self.brightness = percent;
         Ok(())
@@ -88,7 +87,7 @@ impl AdjustableMonitor for DdcMonitor {
 }
 
 pub(super) fn discover(connectors: &Connectors) -> Result<DdcDiscovery, BackendError> {
-    let buses = i2c::display_buses()
+    let buses = i2c::display_buses(connectors)
         .map_err(|error| BackendError::io("failed to enumerate I2C buses", error))?;
     let mut monitors = Vec::new();
     let mut warnings = Vec::new();
@@ -252,10 +251,8 @@ fn is_access_error(error: &io::Error) -> bool {
 }
 
 pub(super) fn read_edid(bus: u32) -> io::Result<Vec<u8>> {
-    let mut device = I2cDevice::open_shared(bus, EDID_ADDRESS)?;
-    device.write(&[0])?;
     let mut edid = vec![0; edid::BLOCK_LEN];
-    device.read(&mut edid)?;
+    i2c::read_register(bus, EDID_ADDRESS, 0, &mut edid)?;
     Ok(edid)
 }
 
@@ -386,6 +383,29 @@ impl DdcChannel {
 
 fn next_commands() -> MutexGuard<'static, BTreeMap<u32, Instant>> {
     NEXT_COMMAND.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn set_vcp(channel: &mut DdcChannel, code: u8, value: u16) -> io::Result<()> {
+    let request = set_vcp_request(code, value);
+    retry_io(SET_VCP_ATTEMPTS, RETRY_DELAY, || channel.write(&request))
+}
+
+fn retry_io(
+    attempts: usize,
+    delay: Duration,
+    mut op: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        if attempt > 0 {
+            thread::sleep(delay);
+        }
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt + 1 < attempts => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn get_vcp(channel: &mut DdcChannel, code: u8) -> Result<VcpValue, DdcError> {
@@ -520,12 +540,14 @@ fn parse_get_vcp_reply(code: u8, reply: &[u8; GET_VCP_REPLY_LEN]) -> Result<VcpV
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io;
+    use std::time::Duration;
 
     use super::{
         DdcError, Edid, GET_VCP_REPLY_LEN, HOST_READ_ADDRESS, MonitorGroup, Placement, VcpValue,
-        checksum, get_vcp_request, parse_get_vcp_reply, probe_group_with, set_vcp_request,
+        checksum, get_vcp_request, parse_get_vcp_reply, probe_group_with, retry_io,
+        set_vcp_request,
     };
 
     fn group(buses: &[u32]) -> MonitorGroup<'static> {
@@ -702,5 +724,29 @@ mod tests {
             parse_get_vcp_reply(0x10, &reply(0, 0x12, 100, 42)),
             Err(DdcError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn retry_io_recovers_from_transient_errors_and_gives_up_when_exhausted() {
+        let attempts = Cell::new(0);
+        let ok = retry_io(3, Duration::ZERO, || {
+            let count = attempts.get() + 1;
+            attempts.set(count);
+            if count < 3 {
+                Err(io::Error::other("transient"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok.is_ok());
+        assert_eq!(attempts.get(), 3);
+
+        let attempts = Cell::new(0);
+        let err = retry_io(2, Duration::ZERO, || {
+            attempts.set(attempts.get() + 1);
+            Err(io::Error::other("persistent"))
+        });
+        assert!(err.is_err());
+        assert_eq!(attempts.get(), 2);
     }
 }

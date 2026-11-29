@@ -80,21 +80,39 @@ impl AdjustableMonitor for BacklightMonitor {
         // logind lets the active session change the backlight without root.
         // Fall back to sysfs for setups where the user owns the device, and
         // keep using it first once logind has failed there.
-        let set_through_sysfs = self.prefer_sysfs && self.write_sysfs(raw).is_ok();
-        if !set_through_sysfs {
-            match set_with_logind(&self.device_name, raw) {
-                Ok(()) => self.prefer_sysfs = false,
-                Err(logind_error) => {
-                    self.write_sysfs(raw)
-                        .map_err(|sysfs_error| BackendError::Device {
-                            context: "failed to set backlight brightness",
-                            details: format!(
-                                "{}: logind: {logind_error}; sysfs: {sysfs_error}",
-                                self.device_name
-                            ),
-                        })?;
-                    self.prefer_sysfs = true;
+        let sysfs_error = if self.prefer_sysfs {
+            match self.write_sysfs(raw) {
+                Ok(()) => {
+                    self.brightness = percent;
+                    return Ok(());
                 }
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+
+        match set_with_logind(&self.device_name, raw) {
+            Ok(()) => self.prefer_sysfs = false,
+            Err(logind_error) => {
+                let sysfs_error = match sysfs_error {
+                    Some(error) => error,
+                    None => match self.write_sysfs(raw) {
+                        Ok(()) => {
+                            self.prefer_sysfs = true;
+                            self.brightness = percent;
+                            return Ok(());
+                        }
+                        Err(error) => error,
+                    },
+                };
+                return Err(BackendError::Device {
+                    context: "failed to set backlight brightness",
+                    details: format!(
+                        "{}: logind: {logind_error}; sysfs: {sysfs_error}",
+                        self.device_name
+                    ),
+                });
             }
         }
 
@@ -222,8 +240,7 @@ fn internal_monitors(mut panels: Vec<Panel>, connectors: &Connectors) -> Vec<Bac
     panels.retain(|panel| panel.values.priority == best_priority);
     panels.sort_by(|left, right| left.device_name.cmp(&right.device_name));
 
-    let panel_count = panels.len();
-    panels
+    let active_panels: Vec<(Panel, Option<String>)> = panels
         .into_iter()
         .filter_map(|panel| {
             let connector_name = match connectors.match_device(&panel.device_path) {
@@ -231,6 +248,14 @@ fn internal_monitors(mut panels: Vec<Panel>, connectors: &Connectors) -> Vec<Bac
                 ConnectorMatch::Inactive => return None,
                 ConnectorMatch::Unknown => None,
             };
+            Some((panel, connector_name))
+        })
+        .collect();
+
+    let panel_count = active_panels.len();
+    active_panels
+        .into_iter()
+        .map(|(panel, connector_name)| {
             let name = match (panel_count, connector_name) {
                 (1, _) => "Built-in Display".to_string(),
                 (_, Some(connector_name)) => format!("Built-in Display ({connector_name})"),
@@ -238,14 +263,14 @@ fn internal_monitors(mut panels: Vec<Panel>, connectors: &Connectors) -> Vec<Bac
             };
             // A raw value of 0 switches some panels off entirely.
             let min = u32::from(panel.values.max > 1);
-            Some(BacklightMonitor::new(
+            BacklightMonitor::new(
                 MonitorId::new(format!("backlight:{}", panel.device_name)),
                 name,
                 panel.device_name,
                 panel.path,
                 &panel.values,
                 min,
-            ))
+            )
         })
         .collect()
 }
@@ -260,9 +285,15 @@ fn external_monitor(
 ) -> Result<Option<BacklightMonitor>, BackendError> {
     let edid_bytes = match known_edid {
         Some(bytes) => Cow::Borrowed(bytes.as_slice()),
-        None => Cow::Owned(ddc::read_edid(bus).map_err(|error| {
-            BackendError::io(format!("failed to read EDID on i2c-{bus}"), error)
-        })?),
+        None => match connectors.match_bus(bus) {
+            ConnectorMatch::Active(connector) if !connector.edid().is_empty() => {
+                Cow::Borrowed(connector.edid())
+            }
+            ConnectorMatch::Inactive => return Ok(None),
+            _ => Cow::Owned(ddc::read_edid(bus).map_err(|error| {
+                BackendError::io(format!("failed to read EDID on i2c-{bus}"), error)
+            })?),
+        },
     };
     let edid = edid::parse(&edid_bytes).ok_or_else(|| BackendError::Device {
         context: "invalid EDID",
@@ -346,9 +377,11 @@ fn read_u32(path: &Path) -> Result<u32, BackendError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use super::{i2c_bus_of, type_priority};
+    use super::drm::{Connectors, test_connector};
+    use super::{BacklightValues, Panel, i2c_bus_of, internal_monitors, type_priority};
+    use crate::controller::AdjustableMonitor;
 
     #[test]
     fn firmware_interfaces_are_preferred() {
@@ -375,5 +408,47 @@ mod tests {
             i2c_bus_of(Path::new("/sys/devices/platform/i2c-designware.0/foo")),
             None
         );
+    }
+
+    #[test]
+    fn single_active_panel_keeps_default_name_when_inactive_panel_is_filtered_out() {
+        let connectors = Connectors::from_connectors(vec![
+            test_connector(
+                "eDP-1",
+                true,
+                PathBuf::from("/sys/devices/drm/card1/card1-eDP-1"),
+            ),
+            test_connector(
+                "eDP-2",
+                false,
+                PathBuf::from("/sys/devices/drm/card1/card1-eDP-2"),
+            ),
+        ]);
+        let panels = vec![
+            Panel {
+                device_name: "intel_backlight".into(),
+                path: PathBuf::from("/sys/class/backlight/intel_backlight"),
+                device_path: PathBuf::from("/sys/devices/drm/card1/card1-eDP-1/intel_backlight"),
+                values: BacklightValues {
+                    priority: 2,
+                    current: 50,
+                    max: 100,
+                },
+            },
+            Panel {
+                device_name: "amdgpu_bl0".into(),
+                path: PathBuf::from("/sys/class/backlight/amdgpu_bl0"),
+                device_path: PathBuf::from("/sys/devices/drm/card1/card1-eDP-2/amdgpu_bl0"),
+                values: BacklightValues {
+                    priority: 2,
+                    current: 50,
+                    max: 100,
+                },
+            },
+        ];
+
+        let monitors = internal_monitors(panels, &connectors);
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].name(), "Built-in Display");
     }
 }

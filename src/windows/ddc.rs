@@ -24,29 +24,11 @@ use crate::scale::{percent_to_raw, raw_to_percent};
 
 pub(super) struct DdcDiscovery {
     pub(super) monitors: Vec<DdcMonitor>,
-    pub(super) warnings: Vec<DdcWarning>,
+    pub(super) warnings: Vec<String>,
 }
 
-pub(super) struct DdcWarning {
-    pub(super) pnp_ids: Vec<String>,
-    pub(super) message: String,
-}
-
-impl DdcWarning {
-    fn inspection_failure(
-        display_name: &str,
-        pnp_ids: &[String],
-        error: impl std::fmt::Display,
-    ) -> Self {
-        Self {
-            pnp_ids: pnp_ids.to_vec(),
-            message: format!("failed to inspect {display_name}: {error}"),
-        }
-    }
-
-    pub(super) fn is_covered_by_wmi(&self, wmi_pnp_ids: &HashSet<String>) -> bool {
-        covered_by_wmi(&self.pnp_ids, wmi_pnp_ids)
-    }
+fn inspection_failure(display_name: &str, error: impl std::fmt::Display) -> String {
+    format!("failed to inspect {display_name}: {error}")
 }
 
 /// Whether every display behind a GDI device is controlled through WMI.
@@ -157,10 +139,9 @@ pub(super) fn discover(
     let mut monitors = Vec::new();
     let results = map_parallel(probes, |probe| {
         let display_name = probe.display_name.clone();
-        let pnp_ids = probe.pnp_ids;
         build_monitor(probe).map_err(|error| {
             let display_name = display_name.as_deref().unwrap_or(UNKNOWN_DISPLAY);
-            DdcWarning::inspection_failure(display_name, pnp_ids, error)
+            inspection_failure(display_name, error)
         })
     });
     for result in results {
@@ -196,7 +177,7 @@ fn physical_monitors<'a>(
     hmonitor: HMONITOR,
     paths: &'a ActiveDisplayPaths,
     wmi_pnp_ids: &HashSet<String>,
-) -> Result<Vec<PhysicalProbe<'a>>, DdcWarning> {
+) -> Result<Vec<PhysicalProbe<'a>>, String> {
     let display_name = display_name(hmonitor);
     let pnp_ids = display_name
         .as_deref()
@@ -209,7 +190,7 @@ fn physical_monitors<'a>(
     let ok = unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) };
     if ok == 0 {
         let error = last_win32_error("GetNumberOfPhysicalMonitorsFromHMONITOR failed");
-        return Err(DdcWarning::inspection_failure(label, pnp_ids, error));
+        return Err(inspection_failure(label, error));
     }
     if count == 0 {
         return Ok(Vec::new());
@@ -220,7 +201,7 @@ fn physical_monitors<'a>(
         unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, count, physical_monitors.as_mut_ptr()) };
     if ok == 0 {
         let error = last_win32_error("GetPhysicalMonitorsFromHMONITOR failed");
-        return Err(DdcWarning::inspection_failure(label, pnp_ids, error));
+        return Err(inspection_failure(label, error));
     }
 
     Ok(physical_monitors

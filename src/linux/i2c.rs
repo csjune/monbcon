@@ -1,11 +1,16 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use super::drm::Connectors;
 
 const I2C_DEVICES_PATH: &str = "/sys/bus/i2c/devices";
 const I2C_SLAVE: libc::c_ulong = 0x0703;
 const I2C_SLAVE_FORCE: libc::c_ulong = 0x0706;
+const I2C_RDWR: libc::c_ulong = 0x0707;
+const I2C_M_RD: u16 = 0x0001;
+const PCI_DISPLAY_CLASS_PREFIX: u32 = 0x03;
 
 /// Adapter names that never carry a display's DDC channel. Probing them can
 /// touch unrelated hardware such as memory SPD EEPROMs.
@@ -29,7 +34,7 @@ impl I2cBus {
     }
 }
 
-pub(super) fn display_buses() -> io::Result<Vec<I2cBus>> {
+pub(super) fn display_buses(connectors: &Connectors) -> io::Result<Vec<I2cBus>> {
     let mut buses = Vec::new();
     for entry in fs::read_dir(I2C_DEVICES_PATH)?.flatten() {
         let file_name = entry.file_name();
@@ -40,8 +45,14 @@ pub(super) fn display_buses() -> io::Result<Vec<I2cBus>> {
         else {
             continue;
         };
-        let adapter_name = fs::read_to_string(entry.path().join("name")).unwrap_or_default();
+        let path = entry.path();
+        let adapter_name = fs::read_to_string(path.join("name")).unwrap_or_default();
         if is_ignored_adapter(adapter_name.trim()) {
+            continue;
+        }
+        if let Ok(device_path) = fs::canonicalize(&path)
+            && !is_display_bus_path(&device_path, connectors)
+        {
             continue;
         }
         buses.push(I2cBus { number });
@@ -54,10 +65,103 @@ pub(super) fn bus_device_path(bus: u32) -> PathBuf {
     Path::new(I2C_DEVICES_PATH).join(format!("i2c-{bus}"))
 }
 
+fn is_display_bus_path(device_path: &Path, connectors: &Connectors) -> bool {
+    for ancestor in device_path.ancestors() {
+        if let Ok(class) = fs::read_to_string(ancestor.join("class")) {
+            return is_pci_display_class(&class);
+        }
+    }
+    path_has_drm_component(device_path)
+        || connectors.has_bus_path(device_path)
+        || connectors.is_empty()
+}
+
+fn is_pci_display_class(text: &str) -> bool {
+    let trimmed = text.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).is_ok_and(|value| (value >> 16) == PCI_DISPLAY_CLASS_PREFIX)
+}
+
+fn path_has_drm_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(part) if part == "drm"))
+}
+
 fn is_ignored_adapter(name: &str) -> bool {
     IGNORED_ADAPTER_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+#[repr(C)]
+struct I2cMsg {
+    addr: u16,
+    flags: u16,
+    len: u16,
+    buf: *mut u8,
+}
+
+#[repr(C)]
+struct I2cRdwrIoctlData {
+    msgs: *mut I2cMsg,
+    nmsgs: u32,
+}
+
+/// Reads `buffer.len()` bytes starting at register `offset` using a combined
+/// `I2C_RDWR` repeated-START transfer, falling back to `write` + `read` when
+/// the adapter does not support `I2C_RDWR`.
+pub(super) fn read_register(
+    bus: u32,
+    address: u16,
+    offset: u8,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let len = u16::try_from(buffer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "I2C read buffer too large"))?;
+    let file = open_bus(bus)?;
+    let mut offset_byte = [offset];
+    let mut msgs = [
+        I2cMsg {
+            addr: address,
+            flags: 0,
+            len: 1,
+            buf: offset_byte.as_mut_ptr(),
+        },
+        I2cMsg {
+            addr: address,
+            flags: I2C_M_RD,
+            len,
+            buf: buffer.as_mut_ptr(),
+        },
+    ];
+    let mut data = I2cRdwrIoctlData {
+        msgs: msgs.as_mut_ptr(),
+        nmsgs: msgs.len() as u32,
+    };
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), I2C_RDWR as _, &mut data) };
+    if result >= 0 {
+        if result as usize == msgs.len() {
+            return Ok(());
+        }
+        return Err(io::Error::other(format!(
+            "I2C_RDWR transferred {result} of {} messages",
+            msgs.len()
+        )));
+    }
+    let error = io::Error::last_os_error();
+    if !matches!(
+        error.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL)
+    ) {
+        return Err(error);
+    }
+
+    let mut device = I2cDevice::open_shared(bus, address)?;
+    device.write(&[offset])?;
+    device.read(buffer)
 }
 
 /// An i2c-dev handle bound to one target address.
@@ -76,7 +180,7 @@ impl I2cDevice {
 
     /// Binds to `address` even when a kernel driver owns it. Only use this
     /// for read-only access such as fetching an EDID from its EEPROM.
-    pub(super) fn open_shared(bus: u32, address: u16) -> io::Result<Self> {
+    fn open_shared(bus: u32, address: u16) -> io::Result<Self> {
         let file = open_bus(bus)?;
         if let Err(error) = set_target(&file, I2C_SLAVE, address) {
             if !is_busy(&error) {
@@ -119,7 +223,9 @@ fn set_target(file: &File, request: libc::c_ulong, address: u16) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::is_ignored_adapter;
+    use std::path::Path;
+
+    use super::{is_ignored_adapter, is_pci_display_class, path_has_drm_component};
 
     #[test]
     fn non_display_adapters_are_ignored() {
@@ -129,5 +235,24 @@ mod tests {
         assert!(!is_ignored_adapter("i915 gmbus tc1"));
         assert!(!is_ignored_adapter("NVIDIA i2c adapter 1 at 1:00.0"));
         assert!(!is_ignored_adapter("AMDGPU DM i2c hw bus 0"));
+    }
+
+    #[test]
+    fn pci_class_filter_accepts_only_display_controllers() {
+        assert!(is_pci_display_class("0x030000\n"));
+        assert!(is_pci_display_class("0x030200"));
+        assert!(!is_pci_display_class("0x0c0500"));
+        assert!(!is_pci_display_class("0x0c8000"));
+        assert!(!is_pci_display_class("invalid"));
+    }
+
+    #[test]
+    fn drm_component_check_matches_exact_segment() {
+        assert!(path_has_drm_component(Path::new(
+            "/sys/devices/platform/soc/drm/card0/card0-HDMI-A-1/i2c-1"
+        )));
+        assert!(!path_has_drm_component(Path::new(
+            "/sys/devices/platform/drm_aux/i2c-1"
+        )));
     }
 }

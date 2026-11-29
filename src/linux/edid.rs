@@ -57,8 +57,16 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Edid> {
             continue;
         }
         match descriptor[3] {
-            DISPLAY_NAME_TAG => name = descriptor_text(descriptor),
-            SERIAL_NUMBER_TAG => serial_text = descriptor_text(descriptor),
+            DISPLAY_NAME_TAG => {
+                if let Some(parsed) = descriptor_text(descriptor) {
+                    name = Some(parsed);
+                }
+            }
+            SERIAL_NUMBER_TAG => {
+                if let Some(parsed) = descriptor_text(descriptor) {
+                    serial_text = Some(parsed);
+                }
+            }
             _ => {}
         }
     }
@@ -134,5 +142,14 @@ mod tests {
         assert!(parse(&bytes[..64]).is_none());
         bytes[0] = 0xFF;
         assert!(parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn blank_duplicate_descriptor_does_not_erase_earlier_name() {
+        let mut bytes = sample_edid("DELL U2520D", "4P9K923");
+        write_descriptor(&mut bytes, 72, 0xFC, "DELL U2520D");
+        write_descriptor(&mut bytes, 108, 0xFC, "");
+        let edid = parse(&bytes).expect("valid EDID");
+        assert_eq!(edid.display_name(), "DELL U2520D");
     }
 }

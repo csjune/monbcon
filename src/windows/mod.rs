@@ -69,10 +69,9 @@ pub(crate) fn discover() -> Discovery {
         .map(|monitor| monitor.pnp_id().to_string())
         .collect::<HashSet<_>>();
 
-    let mut ddc_warnings = Vec::new();
     if let Some(ddc) = discovery.backend("DDC monitors", ddc::discover(&active_paths, &wmi_pnp_ids))
     {
-        ddc_warnings = ddc.warnings;
+        discovery.extend_warnings(ddc.warnings);
         for monitor in ddc.monitors {
             discovery.add(monitor);
         }
@@ -84,13 +83,6 @@ pub(crate) fn discover() -> Discovery {
             discovery.add(monitor);
         }
     }
-
-    discovery.extend_warnings(
-        ddc_warnings
-            .into_iter()
-            .filter(|warning| !warning.is_covered_by_wmi(&wmi_pnp_ids))
-            .map(|warning| warning.message),
-    );
 
     discovery
 }

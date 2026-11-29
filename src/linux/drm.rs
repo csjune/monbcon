@@ -16,6 +16,12 @@ pub(super) struct Connector {
     edid: Vec<u8>,
 }
 
+impl Connector {
+    pub(super) fn edid(&self) -> &[u8] {
+        &self.edid
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Connectors {
     connectors: Vec<Connector>,
@@ -70,6 +76,14 @@ impl Connectors {
         }
     }
 
+    pub(super) fn has_bus_path(&self, bus_path: &Path) -> bool {
+        !matches!(self.match_bus_path(bus_path), ConnectorMatch::Unknown)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.connectors.is_empty()
+    }
+
     fn match_bus_path(&self, bus_path: &Path) -> ConnectorMatch<'_> {
         self.first_match(|connector| {
             bus_path.starts_with(&connector.device_path)
@@ -122,6 +136,12 @@ pub(super) fn connectors() -> Result<Connectors, BackendError> {
         });
     }
 
+    connectors.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.device_path.cmp(&right.device_path))
+    });
+
     Ok(Connectors { connectors })
 }
 
@@ -136,6 +156,24 @@ fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
         .map(|value| value.trim().to_string())
+}
+
+#[cfg(test)]
+impl Connectors {
+    pub(super) fn from_connectors(connectors: Vec<Connector>) -> Self {
+        Self { connectors }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_connector(name: &str, active: bool, device_path: PathBuf) -> Connector {
+    Connector {
+        name: name.into(),
+        active,
+        device_path,
+        ddc_path: None,
+        edid: Vec::new(),
+    }
 }
 
 #[cfg(test)]
