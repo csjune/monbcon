@@ -121,39 +121,46 @@ impl AdjustableMonitor for BacklightMonitor {
     }
 }
 
-/// The system bus connection shared by every backlight. Each connection runs
-/// its own executor thread, so one is kept rather than one per call.
-static SYSTEM_BUS: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
+/// The system bus connection shared by every backlight, kept open across
+/// calls rather than reconnecting for each brightness change.
+static SYSTEM_BUS: Mutex<Option<zbus::Connection>> = Mutex::new(None);
 
 fn set_with_logind(device_name: &str, raw: u32) -> zbus::Result<()> {
-    let connection = {
-        let mut system_bus = SYSTEM_BUS.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*system_bus {
-            Some(connection) => connection.clone(),
-            None => system_bus
-                .insert(zbus::blocking::Connection::system()?)
-                .clone(),
-        }
-    };
-    let result = connection.call_method(
-        Some("org.freedesktop.login1"),
-        "/org/freedesktop/login1/session/auto",
-        Some("org.freedesktop.login1.Session"),
-        "SetBrightness",
-        &(SUBSYSTEM, device_name, raw),
-    );
-    // logind rejecting the call leaves the connection usable; anything else
-    // may mean it broke, so the next call reconnects.
-    if result
-        .as_ref()
-        .is_err_and(|error| !matches!(error, zbus::Error::MethodError(..)))
-    {
-        SYSTEM_BUS
+    zbus::block_on(async {
+        let connection = match SYSTEM_BUS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-    }
-    result.map(|_| ())
+            .clone()
+        {
+            Some(connection) => connection,
+            None => {
+                let connection = zbus::Connection::system().await?;
+                let mut system_bus = SYSTEM_BUS.lock().unwrap_or_else(PoisonError::into_inner);
+                system_bus.get_or_insert(connection).clone()
+            }
+        };
+        let result = connection
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1/session/auto",
+                Some("org.freedesktop.login1.Session"),
+                "SetBrightness",
+                &(SUBSYSTEM, device_name, raw),
+            )
+            .await;
+        // logind rejecting the call leaves the connection usable; anything else
+        // may mean it broke, so the next call reconnects.
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, zbus::Error::MethodError(..)))
+        {
+            SYSTEM_BUS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        }
+        result.map(|_| ())
+    })
 }
 
 /// Discovers internal panels and monitors exposed by the out-of-tree
